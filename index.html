@@ -82,6 +82,7 @@ select{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-ra
 .stats{flex-wrap:wrap}.stat{min-width:200px}.stat small{display:block;color:var(--mu);font:12px var(--mono);text-transform:none;letter-spacing:0}
 .bar{height:4px;background:var(--s3);border-radius:2px;margin:8px 0 6px;overflow:hidden}.bar i{display:block;height:100%;transition:width .6s,background .3s}
 .cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(80px,1fr));gap:12px}.core small{color:var(--mu);font:11px var(--mono)}.core b{font:600 13px var(--mono);float:right}
+#tout{height:min(52vh,520px);overflow:auto;padding:12px 14px;font:13px/1.55 var(--mono);color:#cfccc1;white-space:pre-wrap;word-break:break-word;margin:0}
 </style></head><body>
 <aside><div class="logo" onclick="location.hash='#/'"><svg viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#ff9f1c"/><path d="M9 10l7 6-7 6" fill="none" stroke="#14110a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><rect x="18" y="20" width="6" height="3" rx="1" fill="#14110a"/><circle cx="24" cy="9" r="2.2" fill="#14110a"/></svg><span class="wm">mon<b>panel</b></span></div>
 <a class="nav" id="nh" href="#/"></a><a class="nav" id="ns" href="#/server"></a><a class="nav" id="nm" href="#/monitoring"></a><a class="nav" id="nu" href="#/users"></a><div class="lbl">Mes apps</div><div id="side"></div><div class="uchip" id="uchip"></div></aside>
@@ -92,6 +93,7 @@ const IC={edit:'<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
 const ic=(n,s=16)=>`<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${IC[n]}</svg>`;
 const L={running:'En ligne',stopped:'Arrêté',installing:'Installation…',starting:'Démarrage…'};
 const pill=s=>`<span class="pill ${s}"><span class="dot ${s}"></span>${L[s]||s}</span>`;
+let tOff=0,tRun=false,tHist=[],tHi=0,tTimer=0,tMode='';
 let curUrl='',curAuto=false,timer,cur='',offset=0,appName='',editPath='',pend='',tabN=1,apps=[],q='';
 function toast(m,e){const t=document.createElement('div');t.className='toast'+(e?' e':'');t.textContent=m;$('#toasts').append(t);setTimeout(()=>t.remove(),3500)}
 async function api(u,o={}){if(o.json){o.body=JSON.stringify(o.json);o.headers={'Content-Type':'application/json'};delete o.json}
@@ -127,17 +129,19 @@ async function createApp(){const n=await ask({title:'Nouvelle app',text:'Un envi
 async function ctl(n,a){await api(`/apps/${n}/${a}`,{method:'POST'});await side();route(1)}
 async function delApp(n){if(await ask({title:'Supprimer « '+E(n)+' » ?',text:'Tous ses fichiers et son environnement seront effacés.',ok:'Supprimer',danger:1})){await api('/apps/'+n,{method:'DELETE'});toast('App supprimée');location.hash='#/';route()}}
 
-async function appPage(n){const my=navId;appName=n;cur='';offset=0;pend='';tabN=1;const i=await api(`/apps/${n}/info`);if(my!=navId)return;
+async function appPage(n){const my=navId;appName=n;cur='';offset=0;pend='';tabN=1;tOff=0;tRun=false;tHi=0;const i=await api(`/apps/${n}/info`);if(my!=navId)return;
  $('#app').innerHTML=`<a class="btn" href="#/" style="margin-bottom:18px">${ic('back')}Retour</a>
  <div class="top"><div><h1>${E(n)}</h1><div class="row" style="margin-top:8px"><span id="st">${pill(i.status)}</span><span class="chip">python · venv</span></div></div><div class="sp"></div>
  <button class="btn p" onclick="ctl2('start')">${ic('play')}Démarrer</button><button class="btn" onclick="ctl2('restart')">${ic('re')}Redémarrer</button><button class="btn d" onclick="ctl2('stop')">${ic('stop')}Arrêter</button></div>
  <div class="card row"><span style="color:var(--mu)">Fichier de démarrage</span><input id="entry" value="${E(i.entry)}" style="width:200px;font-family:ui-monospace,monospace"><button class="btn" onclick="saveEntry()">Enregistrer</button></div>
  <div class="card row" style="margin-top:10px"><span style="color:var(--mu)">Adresse</span><span id="urlbox" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis"></span><button class="btn i" title="Modifier l'adresse" onclick="editUrl()">${ic('edit')}</button></div>
  <div class="card row" style="margin-top:10px"><span style="color:var(--mu)">Démarrer au boot (systemd)</span><span class="sp"></span><span id="sdnote" style="color:var(--mu);font-size:12px"></span><button class="btn" id="asbtn" onclick="toggleAuto()"></button></div>
- <div class="tabs"><div class="tab on" id="t1" onclick="tab(1)">${ic('term')}Console</div><div class="tab" id="t2" onclick="tab(2)">${ic('folder')}Fichiers</div>${me.role=='admin'?`<div class="tab" id="t3" onclick="tab(3)">${ic('user')}Accès</div>`:''}</div>
+ <div class="tabs"><div class="tab on" id="t1" onclick="tab(1)">${ic('term')}Console</div><div class="tab" id="t2" onclick="tab(2)">${ic('folder')}Fichiers</div><div class="tab" id="t4" onclick="tab(4)">${ic('term')}Terminal</div>${me.role=='admin'?`<div class="tab" id="t3" onclick="tab(3)">${ic('user')}Accès</div>`:''}</div>
  <div id="p1"><div class="term"><div class="th"><i></i><i></i><i></i><small>${E(n)} — console</small><span class="sp"></span>
  <button class="btn i" title="Copier" onclick="navigator.clipboard.writeText($('#log').innerText);toast('Copié')">${ic('copy',14)}</button><button class="btn i" title="Vider" onclick="$('#log').innerHTML=''">${ic('trash',14)}</button></div>
- <div id="log"></div><div class="ci"><b>›</b><input id="cmd" placeholder="Envoyer du texte au programme (entrée)…" onkeydown="event.key=='Enter'&&sendCmd()"></div></div></div><div id="p2" style="display:none"></div><div id="p3" style="display:none"></div>`;
+ <div id="log"></div><div class="ci"><b>›</b><input id="cmd" placeholder="Envoyer du texte au programme (entrée)…" onkeydown="event.key=='Enter'&&sendCmd()"></div></div></div><div id="p2" style="display:none"></div><div id="p4" style="display:none"><div class="term"><div class="th"><i></i><i></i><i></i><small>${E(n)} — terminal</small><span class="chip" id="tmode" style="margin-left:8px"></span><span class="sp"></span>
+ <button class="btn i d" id="tkill" title="Arrêter la commande (Ctrl+C)" style="display:none" onclick="termKill()">${ic('stop',14)}</button><button class="btn i" title="Copier" onclick="navigator.clipboard.writeText($('#tout').innerText);toast('Copié')">${ic('copy',14)}</button></div>
+ <pre id="tout"></pre><div class="ci"><b id="tps">~ $</b><input id="tcmd" autocomplete="off" spellcheck="false" placeholder="Tape une commande (help pour l'aide)…" onkeydown="termKey(event)"></div></div></div><div id="p3" style="display:none"></div>`;
  curUrl=i.url||'';curAuto=!!i.autostart;showUrl();showAuto();timer=setInterval(poll,1000);poll()}
 function showUrl(){const b=$('#urlbox');if(!b)return;b.innerHTML=curUrl?`<a href="${E(curUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--ac);font-family:ui-monospace,monospace">${E(curUrl)}</a>`:'<span style="color:var(--mu)">Aucune adresse — clique sur le crayon</span>'}
 async function editUrl(){const v=await ask({title:'Adresse de l\'app',text:'Ex : http://192.168.1.1:8080 (laisse vide pour effacer)',input:'http://192.168.1.1:8080',value:curUrl,ok:'Enregistrer'});if(v===null)return;
@@ -148,7 +152,7 @@ async function toggleAuto(){try{const r=await api(`/apps/${appName}/config`,{met
   else if(!s.supported)toast('systemd indisponible ici : flag enregistré, mais pas de démarrage au boot',1)}
  else if(curAuto)toast('Activé. Un admin doit installer le service systemd (page Serveur).')
  else toast('Démarrage au boot désactivé')}catch(e){}}
-function tab(k){tabN=k;[1,2,3].forEach(x=>{const p=$('#p'+x);if(!p)return;p.style.display=x==k?'block':'none';$('#t'+x).classList.toggle('on',x==k)});if(k==2)loadFiles();if(k==3)loadAccess()}
+function tab(k){tabN=k;[1,2,3,4].forEach(x=>{const p=$('#p'+x);if(!p)return;p.style.display=x==k?'block':'none';$('#t'+x).classList.toggle('on',x==k)});if(k==2)loadFiles();if(k==3)loadAccess();if(k==4)termInit()}
 async function ctl2(a){await api(`/apps/${appName}/${a}`,{method:'POST'});if(a!='stop'){offset=0;pend='';$('#log').innerHTML=''}poll();side()}
 async function saveEntry(){await api(`/apps/${appName}/config`,{method:'PUT',json:{entry:$('#entry').value}});toast('Enregistré ✓')}
 async function sendCmd(){const v=$('#cmd').value;$('#cmd').value='';try{await api(`/apps/${appName}/stdin`,{method:'POST',json:{text:v}})}catch(e){}}
@@ -159,6 +163,25 @@ function addLines(ls){const l=$('#log');const b=l.scrollHeight-l.scrollTop-l.cli
 async function poll(){const r=await api(`/apps/${appName}/logs?offset=${offset}`).catch(()=>null);if(!r||!$('#log'))return;
  if(r.reset){$('#log').innerHTML='';pend=''}offset=r.offset;const ls=(pend+r.text).split('\n');pend=ls.pop();
  if(!r.text&&pend){ls.push(pend);pend=''}addLines(ls);$('#st').innerHTML=pill(r.status)+(r.stat?` <span class="chip">CPU ${r.stat.cpu} %</span> <span class="chip">RAM ${fmtB(r.stat.rss)}</span>`:'')}
+
+const ANSI=/\x1b\[[0-9;?]*[A-Za-z]/g;
+function termInit(){const i=$('#tcmd');i&&i.focus();if(!tTimer)tTimer=setInterval(termPoll,600);termPoll()}
+async function termPoll(){const o=$('#tout');if(!o){clearInterval(tTimer);tTimer=0;return}if(tabN!=4)return;
+ const r=await api(`/apps/${appName}/term/out?offset=${tOff}`).catch(()=>null);if(!r||!$('#tout'))return;
+ if(r.reset)o.textContent='';
+ if(r.text){const b=o.scrollHeight-o.scrollTop-o.clientHeight<50;o.append(document.createTextNode(r.text.replace(ANSI,'')));
+  if(o.textContent.length>400000)o.textContent=o.textContent.slice(-200000);if(b)o.scrollTop=o.scrollHeight}
+ tOff=r.offset;tRun=r.running;$('#tps').textContent=r.prompt;$('#tkill').style.display=r.running?'':'none';
+ $('#tmode').textContent=r.mode=='bwrap'?'isolé (bwrap)':'mode restreint';$('#tmode').title=r.mode=='bwrap'?'Shell complet dans un bac à sable : seul ce projet est visible':'Commandes autorisées uniquement, chemins limités au projet'}
+async function termSend(){const i=$('#tcmd'),v=i.value;if(!v.trim())return;i.value='';tHist.push(v);tHi=tHist.length;
+ if(v.trim()=='clear')$('#tout').textContent='';
+ try{await api(`/apps/${appName}/term/run`,{method:'POST',json:{cmd:v}})}catch(e){}termPoll()}
+async function termKill(){try{await api(`/apps/${appName}/term/kill`,{method:'POST'})}catch(e){}termPoll()}
+function termKey(e){const i=e.target;
+ if(e.key=='Enter'){termSend()}
+ else if(e.key=='c'&&e.ctrlKey&&i.selectionStart==i.selectionEnd){e.preventDefault();termKill()}
+ else if(e.key=='ArrowUp'){e.preventDefault();if(tHi>0)i.value=tHist[--tHi]||''}
+ else if(e.key=='ArrowDown'){e.preventDefault();tHi=Math.min(tHi+1,tHist.length);i.value=tHist[tHi]||''}}
 
 const ext=n=>n.split('.').pop().toLowerCase();
 async function loadFiles(){const f=await api(`/apps/${appName}/files?path=${encodeURIComponent(cur)}`),ps=cur?cur.split('/'):[];
