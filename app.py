@@ -4,7 +4,7 @@ Panneau maison pour gérer des apps Python / bots Discord.
 Lancer :  pip install flask psutil  &&  python app.py   ->  http://localhost:8080
 Premier lancement : crée ton compte administrateur sur la page de connexion.
 """
-import getpass, hashlib, json, os, re, shutil, signal, subprocess, sys, threading, time
+import codecs, getpass, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time
 from pathlib import Path
 import collections, platform, secrets
 from flask import Flask, Response, jsonify, request, session
@@ -184,6 +184,10 @@ def delete_app(name):
     d = app_dir(name)
     stop(name)
     procs.pop(name, None)
+    for k in [k for k in terms if k[0] == name]:
+        t = terms.pop(k)
+        if t.proc:
+            kill_tree(t.proc)
     purge_app(name)
     shutil.rmtree(d, ignore_errors=True)
     return jsonify(ok=True)
@@ -727,6 +731,234 @@ def autostart_apps():
             pass
 
 
+# ---------- Terminal par projet ----------
+# Un shell par app, enfermé dans le dossier du projet.
+#  - Si « bubblewrap » (bwrap) est installé : vrai shell (sh -c) dans un bac à sable ;
+#    le projet est le seul dossier visible en écriture, le reste du disque (dont data/) n'existe pas.
+#  - Sinon : mode restreint, sans shell : liste de commandes autorisées + chemins vérifiés.
+# `cd` est géré par le panneau : impossible de sortir de la racine du projet.
+TERM_TIMEOUT, TERM_MAX = 600, 400_000
+TERM_ALLOWED = ["ls", "cat", "head", "tail", "wc", "grep", "mkdir", "rm", "mv", "cp", "touch", "echo",
+                "git", "python", "python3", "pip", "pip3"]
+TERM_DENY = {"python": {"-c"}, "git": {"-c", "--upload-pack", "--receive-pack", "--exec-path"}}
+BW = None  # chemin de bwrap si utilisable
+terms = {}  # (app, utilisateur) -> TermSess
+
+
+class TermSess:
+    def __init__(self):
+        self.cwd, self.text, self.base = "", "", 0
+        self.proc, self.running = None, False
+        self.lock, self.m = threading.Lock(), threading.Lock()
+
+    def add(self, t):
+        with self.m:
+            self.text += t
+            if len(self.text) > TERM_MAX:
+                cut = len(self.text) - TERM_MAX // 2
+                self.text, self.base = self.text[cut:], self.base + cut
+
+    def clear(self):
+        with self.m:
+            self.base += len(self.text)
+            self.text = ""
+
+    def prompt(self):
+        return "~" + ("/" + self.cwd if self.cwd else "") + " $"
+
+
+def term_sess(name):
+    key = (name, session.get("u"))
+    with lock:
+        if key not in terms:
+            terms[key] = TermSess()
+        return terms[key]
+
+
+def inside(base, p):
+    p = Path(p).resolve()
+    return p == base or base in p.parents
+
+
+def bw_argv(exe, d, cwd, inner):
+    ro, seen = [], set()
+    for p in ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc/resolv.conf", "/etc/hosts",
+              "/etc/nsswitch.conf", "/etc/ssl", "/etc/ca-certificates", "/etc/passwd", "/etc/group",
+              "/etc/alternatives", "/etc/ld.so.cache", "/etc/localtime", "/etc/gitconfig",
+              sys.base_prefix, sys.base_exec_prefix]:
+        if p not in seen:
+            seen.add(p)
+            ro += ["--ro-bind-try", p, p]
+    return ([exe, "--die-with-parent", "--new-session", "--unshare-all", "--share-net",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"] + ro +
+            ["--bind", str(d), str(d), "--chdir", str(cwd)] + inner)
+
+
+def probe_bwrap():
+    global BW
+    exe = None if IS_WIN else shutil.which("bwrap")
+    if not exe:
+        return
+    try:
+        r = subprocess.run(bw_argv(exe, DATA, DATA, ["/bin/sh", "-c", "exit 0"]), capture_output=True, timeout=10)
+        BW = exe if r.returncode == 0 else None
+    except Exception:
+        BW = None
+
+
+def term_env(d):
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONHOME")}
+    env.update(PATH=str(venv_py(d).parent) + os.pathsep + env.get("PATH", ""), VIRTUAL_ENV=str(d / "venv"),
+               HOME=str(d), TERM="dumb", PYTHONUNBUFFERED="1")
+    return env
+
+
+def term_path_ok(d, cwd, a):
+    if a.startswith("~") or re.match(r"^[A-Za-z]:[\\/]", a):
+        raise ValueError(f"Chemin interdit : {a}")
+    if not inside(d, cwd / a):
+        raise ValueError(f"Chemin hors du projet : {a}")
+
+
+def term_restricted(d, cwd, argv, env):
+    if not argv:
+        raise ValueError("Commande vide")
+    c = {"python3": "python", "pip3": "pip"}.get(argv[0], argv[0])
+    if c not in TERM_ALLOWED:
+        raise ValueError(f"{argv[0]} : commande non autorisée (mode restreint, pas de && | > ; ni de shell).\n"
+                         f"Autorisées : {', '.join(TERM_ALLOWED)}, cd, pwd, clear")
+    rest = argv[1:]
+    for a in rest:
+        if a in TERM_DENY.get(c, ()):
+            raise ValueError(f"Option interdite : {a}")
+        vals = [a] if not a.startswith("-") else ([a.split("=", 1)[1]] if "=" in a else [])
+        for v in vals:
+            if v:
+                term_path_ok(d, cwd, v)
+                if c in ("rm", "mv") and (cwd / v).resolve() == d:
+                    raise ValueError("Impossible de supprimer ou déplacer la racine du projet")
+    py = venv_py(d)
+    if c in ("python", "pip"):
+        if not py.exists():
+            raise ValueError("Environnement virtuel absent : démarre l'app une fois pour le créer")
+        return [str(py)] + (["-m", "pip"] if c == "pip" else []) + rest
+    w = shutil.which(c, path=env["PATH"])
+    if not w:
+        raise ValueError(f"{c} : introuvable sur cette machine")
+    return [w] + rest
+
+
+def term_pump(s, proc):
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    timer = threading.Timer(TERM_TIMEOUT, lambda: (s.add(f"\n[délai de {TERM_TIMEOUT // 60} min dépassé, arrêt]\n"), kill_tree(proc)))
+    timer.start()
+    try:
+        while True:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            s.add(dec.decode(chunk))
+        s.add(dec.decode(b"", True))
+    except Exception:
+        pass
+    finally:
+        code = proc.wait()
+        timer.cancel()
+        if code not in (0, None) and code > 0:
+            s.add(f"[code {code}]\n")
+        s.proc, s.running = None, False
+
+
+def term_dispatch(d, cwd, s, cmd):
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        raise ValueError("Guillemets non fermés")
+    c = argv[0] if argv else ""
+    if c == "cd" and len(argv) <= 2:
+        a = argv[1] if len(argv) > 1 else "~"
+        t = (d / a[1:].lstrip("/\\") if a.startswith("~") else cwd / a).resolve()
+        if not inside(d, t):
+            raise ValueError("cd : impossible de sortir de la racine du projet")
+        if not t.is_dir():
+            raise ValueError(f"cd : {a} : dossier introuvable")
+        s.cwd = "" if t == d else t.relative_to(d).as_posix()
+        return
+    if c == "pwd" and len(argv) == 1:
+        s.add(s.prompt()[:-2] + "\n")
+        return
+    if c == "clear" and len(argv) == 1:
+        s.clear()
+        return
+    if c == "help" and len(argv) == 1:
+        s.add("Terminal du projet : tu ne peux pas sortir de sa racine.\n"
+              f"Mode : {'bac à sable (bwrap), shell complet' if BW else 'restreint, commandes autorisées : ' + ', '.join(TERM_ALLOWED)}\n"
+              "Pas de programme interactif (nano, REPL…). Ctrl+C ou bouton Stop pour interrompre.\n")
+        return
+    env = term_env(d)
+    run = bw_argv(BW, d, cwd, ["/bin/sh", "-c", cmd]) if BW else term_restricted(d, cwd, argv, env)
+    kw = dict(cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if not IS_WIN:
+        kw["start_new_session"] = True
+    s.proc = subprocess.Popen(run, **kw)
+    s.running = True
+    threading.Thread(target=term_pump, args=(s, s.proc), daemon=True).start()
+
+
+@app.post("/api/apps/<name>/term/run")
+def term_run(name):
+    d = app_dir(name).resolve()
+    cmd = str((request.json or {}).get("cmd", "")).strip()
+    if not cmd:
+        return jsonify(ok=True)
+    if len(cmd) > 2000:
+        raise ValueError("Commande trop longue")
+    s = term_sess(name)
+    with s.lock:
+        if s.running:
+            raise ValueError("Une commande est déjà en cours (Ctrl+C pour l'arrêter)")
+        cwd = (d / s.cwd).resolve()
+        if not (inside(d, cwd) and cwd.is_dir()):
+            s.cwd, cwd = "", d
+        s.add(f"{s.prompt()} {cmd}\n")
+        log("term", cur_user()["name"], f"{name}: {cmd[:300]}")
+        try:
+            term_dispatch(d, cwd, s, cmd)
+        except (ValueError, OSError) as e:
+            s.add(f"{e}\n")
+    return jsonify(ok=True)
+
+
+@app.get("/api/apps/<name>/term/out")
+def term_out(name):
+    app_dir(name)
+    s = term_sess(name)
+    off = int(request.args.get("offset", 0))
+    with s.m:
+        total = s.base + len(s.text)
+        reset = off > total
+        if reset or off < s.base:
+            off = s.base
+        text = s.text[off - s.base:]
+    return jsonify(text=text, offset=total, reset=reset, running=s.running, prompt=s.prompt(),
+                   mode="bwrap" if BW else "restreint")
+
+
+@app.post("/api/apps/<name>/term/kill")
+def term_kill(name):
+    app_dir(name)
+    s = term_sess(name)
+    p = s.proc
+    if p and p.poll() is None:
+        s.add("^C\n")
+        kill_tree(p)
+        try:
+            p.kill()
+        except Exception:
+            pass
+    return jsonify(ok=True)
+
+
 # ---------- Interface ----------
 @app.get("/")
 def index():
@@ -735,5 +967,6 @@ def index():
 
 
 if __name__ == "__main__":
+    probe_bwrap()
     autostart_apps()
     app.run(host="0.0.0.0", port=8080, threaded=True)
